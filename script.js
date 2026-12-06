@@ -31,6 +31,8 @@ let imageTurn = 0;
 let velocityX = 0;
 let velocityY = 0;
 let velocityTurn = 0;
+let tiltX = 0;
+let tiltY = 0;
 let bloomPulse = 0;
 let hintDismissed = false;
 
@@ -63,6 +65,7 @@ const FRAGMENT_SHADER = `
   uniform float u_time;
   uniform vec3 u_pointer;
   uniform vec3 u_wind;
+  uniform vec2 u_tilt;
   uniform float u_pulse;
   uniform vec4 u_ripples[${MAX_RIPPLES}];
 
@@ -76,8 +79,13 @@ const FRAGMENT_SHADER = `
     } else {
       centered.y *= imageAspect / screenAspect;
     }
-    // Slight scale so gentle sway never reveals hard edges
-    centered *= 0.985;
+
+    // Subtle 3D perspective foreshortening + breathing zoom
+    float breathZoom = 0.975 - sin(u_time * 0.85) * 0.014;
+    centered *= breathZoom;
+    float persp = 1.0 + (centered.x * u_tilt.x - centered.y * u_tilt.y) * 0.16;
+    centered /= max(persp, 0.72);
+
     return vec2(centered.x + 0.5, 0.5 - centered.y);
   }
 
@@ -126,11 +134,13 @@ const FRAGMENT_SHADER = `
       }
     }
 
-    // Buoyant floating-on-water sway (gentle, organic, anchored softly)
+    // Buoyant floating-on-water sway (stronger, organic, anchored softly)
     vec2 imgUv = toImageUv(v_uv + totalDisp);
-    float stemAnchor = clamp(1.05 - imgUv.y * 0.85, 0.15, 1.0);
-    float floatWaveX = sin(u_time * 0.52 + imgUv.y * 2.6) * 0.0042 * stemAnchor;
-    float floatWaveY = cos(u_time * 0.41 + imgUv.x * 2.2) * 0.0030 * stemAnchor;
+    float stemAnchor = clamp(1.08 - imgUv.y * 0.82, 0.18, 1.0);
+    float floatWaveX = (sin(u_time * 0.68 + imgUv.y * 2.8) * 0.0075 +
+                        sin(u_time * 0.37) * 0.0045) * stemAnchor;
+    float floatWaveY = (cos(u_time * 0.54 + imgUv.x * 2.4) * 0.0055 +
+                        cos(u_time * 0.29) * 0.0035) * stemAnchor;
     vec2 windOffset = vec2(u_wind.x * stemAnchor + floatWaveX, u_wind.y * stemAnchor + floatWaveY);
 
     // Subtle buoyant tilt around center-bottom
@@ -140,12 +150,39 @@ const FRAGMENT_SHADER = `
     imgUv = vec2(pivot.x * c - pivot.y * s, pivot.x * s + pivot.y * c) + vec2(0.5, 0.62);
     imgUv -= windOffset;
 
+    // 3D Depth-Map Relief Parallax: brighter upper petals sit closer in 3D space
+    vec3 baseSample = sampleFeathered(imgUv);
+    float baseLum = dot(baseSample, vec3(0.299, 0.587, 0.114));
+    float depth = smoothstep(0.04, 0.85, baseLum) * (0.42 + 0.58 * clamp(1.0 - imgUv.y, 0.0, 1.0));
+
+    // Individual petal breathing wave + 3D parallax offset
+    vec2 petalRipple = vec2(
+      sin(u_time * 1.15 + imgUv.y * 5.2 + imgUv.x * 3.4),
+      cos(u_time * 0.95 + imgUv.x * 4.8 - imgUv.y * 2.8)
+    ) * 0.0048 * depth;
+
+    imgUv += u_tilt * depth * 0.042 + petalRipple + totalDisp * (depth * 0.45);
+
     // Chromatic dispersion along ripple crests + soft dreamy bloom halo
     vec2 chroma = totalDisp * 0.6;
     float r = sampleFeathered(imgUv + chroma).r;
     float g = sampleFeathered(imgUv).g;
     float b = sampleFeathered(imgUv - chroma).b;
     vec3 color = vec3(r, g, b);
+
+    // 3D surface normal estimation for subtle volumetric petal sheen
+    vec2 nStep = vec2(0.003, 0.003 * aspect);
+    float lumR = dot(sampleFeathered(imgUv + vec2(nStep.x, 0.0)), vec3(0.299, 0.587, 0.114));
+    float lumD = dot(sampleFeathered(imgUv + vec2(0.0, nStep.y)), vec3(0.299, 0.587, 0.114));
+    float lumC = dot(color, vec3(0.299, 0.587, 0.114));
+    vec3 normal3d = normalize(vec3((lumC - lumR) * 3.2, (lumC - lumD) * 3.2, 0.22));
+    vec3 lightDir = normalize(vec3(
+      u_pointer.z > 0.5 ? (u_pointer.x - 0.5) * 1.4 : sin(u_time * 0.45) * 0.6,
+      u_pointer.z > 0.5 ? (u_pointer.y - 0.5) * 1.4 : cos(u_time * 0.35) * 0.5 + 0.2,
+      0.85
+    ));
+    float spec3d = pow(max(dot(normal3d, lightDir), 0.0), 4.0) * smoothstep(0.15, 0.75, lumC);
+    color += vec3(1.0, 0.85, 0.94) * spec3d * 0.18;
 
     // Dreamy soft-focus bloom (4-tap ethereal glow)
     vec2 bloomStep = vec2(0.0055, 0.0055 * aspect);
@@ -249,6 +286,7 @@ function initWebGL() {
     time: gl.getUniformLocation(program, "u_time"),
     pointer: gl.getUniformLocation(program, "u_pointer"),
     wind: gl.getUniformLocation(program, "u_wind"),
+    tilt: gl.getUniformLocation(program, "u_tilt"),
     pulse: gl.getUniformLocation(program, "u_pulse"),
     ripples: gl.getUniformLocation(program, "u_ripples"),
   };
@@ -277,17 +315,19 @@ function resizeCanvases() {
 
 function seedParticles() {
   const count = reducedMotion
-    ? 14
-    : Math.min(48, Math.max(20, Math.round((width * height) / 34000)));
+    ? 28
+    : Math.min(150, Math.max(75, Math.round((width * height) / 10500)));
   while (particles.length < count) {
-    const depth = 0.35 + Math.random() * 0.65;
+    const isMicro = Math.random() < 0.65;
+    const depth = isMicro ? 0.2 + Math.random() * 0.45 : 0.55 + Math.random() * 0.65;
     particles.push({
       x: Math.random() * width,
       y: Math.random() * height,
-      radius: (0.7 + Math.random() * 1.6) * depth,
-      alpha: (0.14 + Math.random() * 0.34) * depth,
+      radius: isMicro ? 0.4 + Math.random() * 0.75 : 0.95 + Math.random() * 1.55,
+      alpha: isMicro ? 0.14 + Math.random() * 0.28 : 0.2 + Math.random() * 0.38,
       phase: Math.random() * Math.PI * 2,
-      speed: (0.14 + Math.random() * 0.34) * depth,
+      speed: (0.1 + Math.random() * 0.34) * depth,
+      depth,
       warmth: Math.random(),
     });
   }
@@ -426,32 +466,42 @@ function updateMotion(time, delta) {
     : 0;
   const wind = proximity * Math.min(Math.hypot(pointer.vx, pointer.vy) / 42, 1.5);
   const seconds = time * 0.001;
-  // Slow, buoyant floating-on-water drift
-  const driftX = Math.sin(seconds * 0.31) * 5.2 + Math.sin(seconds * 0.17) * 2.4;
-  const driftY = Math.cos(seconds * 0.27) * 4.8 + Math.cos(seconds * 0.13) * 2.2;
+  // Stronger, buoyant floating-on-water drift + 3D orbital tilt
+  const driftX = Math.sin(seconds * 0.42) * 9.5 + Math.sin(seconds * 0.19) * 4.5;
+  const driftY = Math.cos(seconds * 0.34) * 8.0 + Math.cos(seconds * 0.15) * 3.8;
 
   const targetX =
     driftX +
     (pointer.active
-      ? (dx / Math.max(distance, 1)) * proximity * 14 - pointer.vx * wind * 0.14
+      ? (dx / Math.max(distance, 1)) * proximity * 22 - pointer.vx * wind * 0.16
       : 0);
   const targetY =
     driftY +
     (pointer.active
-      ? (dy / Math.max(distance, 1)) * proximity * 10 - pointer.vy * wind * 0.11
+      ? (dy / Math.max(distance, 1)) * proximity * 16 - pointer.vy * wind * 0.13
       : 0);
   const targetTurn =
-    Math.sin(seconds * 0.23) * 0.55 +
+    Math.sin(seconds * 0.28) * 1.25 +
     (pointer.active
-      ? (dx / Math.max(distance, 1)) * proximity * 1.1 - pointer.vx * wind * 0.014
+      ? (dx / Math.max(distance, 1)) * proximity * 1.9 - pointer.vx * wind * 0.018
       : 0);
 
-  velocityX += (targetX - imageX) * 0.016 * dt;
-  velocityY += (targetY - imageY) * 0.016 * dt;
-  velocityTurn += (targetTurn - imageTurn) * 0.012 * dt;
-  velocityX *= 0.968;
-  velocityY *= 0.968;
-  velocityTurn *= 0.96;
+  const targetTiltX =
+    Math.sin(seconds * 0.46) * 0.28 +
+    (pointer.active ? ((pointer.x / Math.max(width, 1)) - 0.5) * 0.85 : 0);
+  const targetTiltY =
+    Math.cos(seconds * 0.38) * 0.24 +
+    (pointer.active ? ((pointer.y / Math.max(height, 1)) - 0.5) * 0.75 : 0);
+
+  tiltX += (targetTiltX - tiltX) * 0.045 * dt;
+  tiltY += (targetTiltY - tiltY) * 0.045 * dt;
+
+  velocityX += (targetX - imageX) * 0.02 * dt;
+  velocityY += (targetY - imageY) * 0.02 * dt;
+  velocityTurn += (targetTurn - imageTurn) * 0.015 * dt;
+  velocityX *= 0.964;
+  velocityY *= 0.964;
+  velocityTurn *= 0.955;
 
   imageX += velocityX * dt;
   imageY += velocityY * dt;
@@ -488,6 +538,7 @@ function renderWebGL(time) {
     -imageY / Math.max(height, 1),
     (imageTurn * Math.PI) / 180,
   );
+  gl.uniform2f(uniforms.tilt, tiltX, tiltY);
   gl.uniform1f(uniforms.pulse, bloomPulse);
 
   const rippleData = new Float32Array(MAX_RIPPLES * 4);
@@ -547,9 +598,11 @@ function drawParticles(time, delta) {
       }
     }
 
-    const twinkle = reducedMotion ? 1 : 0.72 + 0.28 * Math.sin(seconds * 1.7 + p.phase);
+    const twinkle = reducedMotion ? 1 : 0.65 + 0.35 * Math.sin(seconds * 1.85 + p.phase);
     const alpha = (p.alpha + response * 0.42) * twinkle;
-    drawGlowDot(p.x, p.y, p.radius + response * 0.85, alpha, p.warmth);
+    const parallaxX = p.x - tiltX * (p.depth || 0.5) * 18;
+    const parallaxY = p.y - tiltY * (p.depth || 0.5) * 14;
+    drawGlowDot(parallaxX, parallaxY, p.radius + response * 0.85, alpha, p.warmth);
   });
 
   for (let i = burstParticles.length - 1; i >= 0; i -= 1) {

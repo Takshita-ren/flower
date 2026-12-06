@@ -113,6 +113,7 @@ body.has-webgl .artwork__image {
 
 .water {
   z-index: 4;
+  mix-blend-mode: screen;
 }
 
 .grain {
