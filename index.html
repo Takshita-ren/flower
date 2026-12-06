@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#030204" />
+    <meta
+      name="description"
+      content="A luminous pink peony, drifting softly in a dark, quiet world."
+    />
+    <title>Bloom</title>
+    <link rel="stylesheet" href="styles.css" />
+    <script src="script.js" defer></script>
+  </head>
+  <body>
+    <main class="artwork" aria-label="A luminous pink peony">
+      <img
+        class="artwork__image"
+        src="assets/peonies.jpeg"
+        alt="A glowing pink peony with two smaller buds against a dark background"
+        fetchpriority="high"
+      />
+      <canvas class="bloom-stage" aria-hidden="true"></canvas>
+      <div class="diffusion" aria-hidden="true"></div>
+    </main>
+    <canvas class="water" aria-hidden="true"></canvas>
+    <div class="grain" aria-hidden="true"></div>
+    <p class="hint" aria-hidden="true">Move or touch to stir the light</p>
+  </body>
+</html>
